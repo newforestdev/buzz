@@ -60,15 +60,6 @@ pub fn build_imeta_tag(d: &BlobDescriptor) -> Vec<String> {
     tag
 }
 
-/// MIME types accepted for upload.
-const ALLOWED_MIMES: &[&str] = &[
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-    "video/mp4",
-];
-
 /// Maximum file size for image uploads (50 MB).
 const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -1220,10 +1211,6 @@ impl BuzzClient {
             .map(|t| t.mime_type().to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
-        if !ALLOWED_MIMES.contains(&mime.as_str()) {
-            return Err(CliError::Usage(format!("unsupported file type: {mime}")));
-        }
-
         // 3. Size check
         let max = if mime.starts_with("video/") {
             MAX_VIDEO_BYTES
@@ -2225,6 +2212,38 @@ mod retry_policy_tests {
             captured[1], captured[2],
             "attempt 2 and 3 must use identical event bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_plain_text_reaches_relay() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"plain text attachment").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(request.starts_with("put /upload "));
+            assert!(request.contains("content-type: application/octet-stream"));
+            let body = r#"{"url":"https://relay.test/media/blob.bin","sha256":"abcd","size":21,"type":"application/octet-stream","uploaded":0}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let descriptor = test_client(&format!("http://{address}"))
+            .upload_file(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(descriptor.mime_type, "application/octet-stream");
+        server.await.unwrap();
     }
 
     /// `upload_file` uses `with_retry_body` — the full operation including response

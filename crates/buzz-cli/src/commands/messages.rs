@@ -655,14 +655,9 @@ pub async fn cmd_send_message(
             .upload_file(file_path)
             .await
             .map_err(|e| CliError::Other(format!("upload failed for {file_path}: {e}")))?;
-        media_tags.push(crate::client::build_imeta_tag(&desc));
-        if desc.mime_type.starts_with("video/") {
-            media_content.push_str("\n![video](");
-        } else {
-            media_content.push_str("\n![image](");
-        }
-        media_content.push_str(&desc.url);
-        media_content.push(')');
+        let (tag, line) = attachment_for_message(&desc, file_path)?;
+        media_tags.push(tag);
+        media_content.push_str(&line);
     }
     let final_content = if media_content.is_empty() {
         p.content.clone()
@@ -1081,6 +1076,35 @@ pub async fn dispatch(
     }
 }
 
+fn attachment_for_message(
+    descriptor: &crate::client::BlobDescriptor,
+    file_path: &str,
+) -> Result<(Vec<String>, String), CliError> {
+    let mut tag = crate::client::build_imeta_tag(descriptor);
+    let line = if descriptor.mime_type.starts_with("video/") {
+        format!("\n![video]({})", descriptor.url)
+    } else if descriptor.mime_type.starts_with("image/") {
+        format!("\n![image]({})", descriptor.url)
+    } else {
+        let filename = std::path::Path::new(file_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 255
+                    && !name.chars().any(|c| c.is_control() || c == '\\')
+            })
+            .ok_or_else(|| CliError::Usage("attachment filename is invalid".into()))?;
+        tag.push(format!("filename {filename}"));
+        let label = filename
+            .replace('\\', "\\\\")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
+        format!("\n[{label}]({})", descriptor.url)
+    };
+    Ok((tag, line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1095,6 +1119,49 @@ mod tests {
     };
     use nostr::Keys;
     use serde_json::json;
+
+    #[test]
+    fn generic_attachments_preserve_filename_and_use_file_link() {
+        let descriptor = crate::client::BlobDescriptor {
+            url: "https://relay.test/media/blob.bin".into(),
+            sha256: "ab".repeat(32),
+            size: 12,
+            mime_type: "application/octet-stream".into(),
+            uploaded: 0,
+            dim: None,
+            blurhash: None,
+            thumb: None,
+            duration: None,
+        };
+        let (tag, line) =
+            super::attachment_for_message(&descriptor, "/tmp/report [draft].txt").unwrap();
+        assert!(tag.contains(&"filename report [draft].txt".to_string()));
+        assert!(tag.contains(&"m application/octet-stream".to_string()));
+        assert_eq!(
+            line,
+            "\n[report \\[draft\\].txt](https://relay.test/media/blob.bin)"
+        );
+    }
+
+    #[test]
+    fn media_attachments_keep_inline_format() {
+        let mut descriptor = crate::client::BlobDescriptor {
+            url: "https://relay.test/media/blob".into(),
+            sha256: "ab".repeat(32),
+            size: 12,
+            mime_type: "image/png".into(),
+            uploaded: 0,
+            dim: None,
+            blurhash: None,
+            thumb: None,
+            duration: None,
+        };
+        let (_, image) = super::attachment_for_message(&descriptor, "test.png").unwrap();
+        assert_eq!(image, "\n![image](https://relay.test/media/blob)");
+        descriptor.mime_type = "video/mp4".into();
+        let (_, video) = super::attachment_for_message(&descriptor, "test.mp4").unwrap();
+        assert_eq!(video, "\n![video](https://relay.test/media/blob)");
+    }
 
     const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const ID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
